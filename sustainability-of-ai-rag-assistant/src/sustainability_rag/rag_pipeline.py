@@ -1,11 +1,14 @@
 import os
+import time
 
 from dotenv import load_dotenv
 from openai import OpenAI
+from transformers import generation
 
 from .config import DEFAULT_PROVIDER, MAX_OUTPUT_TOKENS, MODELS, TOP_K
 from .provider_health import classify_failure
 from .retrieval import retrieve_relevant_chunks, build_context
+from .impact import generation_metadata, initialize_ecologits
 
 #Load environment variables from .env file
 load_dotenv(override=True)
@@ -25,6 +28,15 @@ clients = {
 
 client = clients["openai"]  # used by the EcoLogits experiment harness
 
+def _initialize_impact_estimation():
+    """Initialize optional EcoLogits instrumentation.
+
+    Impact-estimation failure must not prevent answer generation.
+    """
+    try:
+        return initialize_ecologits()
+    except Exception:
+        return None
 
 class GenerationUnavailable(Exception):
     """Generation cannot proceed (credential, quota, availability). Carries no provider internals.
@@ -42,39 +54,110 @@ def check_rate_limit(provider):
     return None
 
 
-def _generate_gemini(messages):
+def _generate_gemini(messages, ecologits_version):
     gemini_key = os.getenv("GEMINI_API_KEY")
+
     if not gemini_key:
         raise GenerationUnavailable("gemini")
+
     from google import genai
     from google.genai import types
-    config = types.GenerateContentConfig(system_instruction=messages[0]["content"],
-                                         max_output_tokens=MAX_OUTPUT_TOKENS, temperature=0)
-    response = genai.Client(api_key=gemini_key).models.generate_content(
-        model=MODELS["gemini"], contents=messages[1]["content"], config=config)
-    return response.text
 
+    config = types.GenerateContentConfig(
+        system_instruction=messages[0]["content"],
+        max_output_tokens=MAX_OUTPUT_TOKENS,
+        temperature=0,
+    )
 
-def _generate_chat(provider, messages):
+    start = time.perf_counter()
+
+    response = genai.Client(
+        api_key=gemini_key,
+    ).models.generate_content(
+        model=MODELS["gemini"],
+        contents=messages[1]["content"],
+        config=config,
+    )
+
+    latency_seconds = time.perf_counter() - start
+
+    return {
+        "text": response.text,
+        "metadata": generation_metadata(
+            response=response,
+            provider="gemini",
+            latency_seconds=latency_seconds,
+            ecologits_version=ecologits_version,
+        ),
+    }
+
+def _generate_chat(provider, messages, ecologits_version):
+    start = time.perf_counter()
+
     response = clients[provider].chat.completions.create(
-        model=MODELS[provider], messages=messages, max_tokens=MAX_OUTPUT_TOKENS, temperature=0)
-    return response.choices[0].message.content
+        model=MODELS[provider],
+        messages=messages,
+        max_tokens=MAX_OUTPUT_TOKENS,
+        temperature=0,
+    )
+
+    latency_seconds = time.perf_counter() - start
+
+    return {
+        "text": response.choices[0].message.content,
+        "metadata": generation_metadata(
+            response=response,
+            provider=provider,
+            latency_seconds=latency_seconds,
+            ecologits_version=ecologits_version,
+        ),
+    }
 
 
 def generate_text(provider, messages):
-    """Generate with exactly the requested provider. Never falls back. Failures become GenerationUnavailable."""
+    """Generate with exactly the requested provider.
+
+    This function never falls back and makes exactly one provider request.
+    """
     if provider != "gemini" and provider not in clients:
         raise ValueError(f"Unknown provider: {provider}")
+
     check_rate_limit(provider)
+
+    ecologits_version = _initialize_impact_estimation()
+
     try:
-        text = _generate_gemini(messages) if provider == "gemini" else _generate_chat(provider, messages)
+        result = (
+            _generate_gemini(
+                messages,
+                ecologits_version,
+            )
+            if provider == "gemini"
+            else _generate_chat(
+                provider,
+                messages,
+                ecologits_version,
+            )
+        )
     except GenerationUnavailable:
         raise
     except Exception as exc:
-        raise GenerationUnavailable(provider, classify_failure(exc) if provider == "gemini" else None) from None
+        raise GenerationUnavailable(
+            provider,
+            classify_failure(exc) if provider == "gemini" else None,
+        ) from None
+
+    text = result["text"]
+
     if not text or not text.strip():
-        raise GenerationUnavailable(provider, "nonretryable" if provider == "gemini" else None)
-    return text.strip()
+        raise GenerationUnavailable(
+            provider,
+            "nonretryable" if provider == "gemini" else None,
+        )
+
+    result["text"] = text.strip()
+
+    return result
 
 SYSTEM_PROMPT = """You are a helpful research assistant specializing in the environmental impacts of artificial intelligence.
 You will be provided with a question and a context containing relevant information. Your task is to answer the question based on the context provided.
@@ -122,14 +205,26 @@ def answer_question(question, content_chunks, embeddings, provider=DEFAULT_PROVI
     ]
 
     #Step 4: Generate the answer with the requested provider (no automatic fallback)
-    answer = generate_text(provider, messages)
+    generation = generate_text(provider, messages)
+    metadata = generation["metadata"]
 
     #Step 5: Return useful debugging information
     return {
         "question": question,
         "context": context,
-        "answer": answer,
+        "answer": generation["text"],
         "provider": provider,
+        "model": metadata["model"] or MODELS[provider],
+        "usage": {
+            "input_tokens": metadata["input_tokens"],
+            "cached_input_tokens": metadata["cached_input_tokens"],
+            "output_tokens": metadata["output_tokens"],
+            "thinking_tokens": metadata["thinking_tokens"],
+        },
+        "latency_seconds": metadata["latency_seconds"],
+        "impacts": metadata["impacts"],
+        "impact_status": metadata["impact_status"],
+        "ecologits_version": metadata["ecologits_version"],
         "retrieved_chunks": results,
-        "source_map": source_map
-    }
+        "source_map": source_map,
+        }

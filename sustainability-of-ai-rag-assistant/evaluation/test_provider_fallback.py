@@ -7,6 +7,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from torchgen import gen
+
 EVAL = Path(__file__).resolve().parent
 sys.path.insert(0, str(EVAL.parent / "src"))
 sys.path.insert(0, str(EVAL))
@@ -20,6 +22,29 @@ CHUNK = {"source_id": "S1", "source": "s.md", "section": "### A", "text": "t", "
 Q = "public question"
 MSGS = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
 
+def generation_result(
+    text="generated answer",
+    provider="gemini",
+):
+    return {
+        "text": text,
+        "metadata": {
+            "provider": provider,
+            "model": (
+                rp.MODELS[provider]
+                if provider in rp.MODELS
+                else None
+            ),
+            "input_tokens": 100,
+            "cached_input_tokens": 0,
+            "output_tokens": 50,
+            "thinking_tokens": None,
+            "latency_seconds": 1.0,
+            "impacts": None,
+            "impact_status": "unsupported",
+            "ecologits_version": None,
+        },
+    }
 
 def isolate_health(test):
     """Point provider-health state at a temp file so tests never touch or count toward real state."""
@@ -53,11 +78,36 @@ class DefaultsTests(unittest.TestCase):
         self.assertEqual(config.MAX_OUTPUT_TOKENS, 500)
 
     def _run(self, provider=None):
-        with mock.patch.object(rp, "retrieve_relevant_chunks", return_value=[(CHUNK, 0.9)]), \
-             mock.patch.object(rp, "build_context", return_value="ctx"), \
-             mock.patch.object(rp, "generate_text", return_value="a") as gen:
-            kw = {} if provider is None else {"provider": provider}
-            out = rp.answer_question(Q, [CHUNK], None, **kw)
+        def fake_generate(selected_provider, messages):
+            return generation_result(
+                text="a",
+                provider=selected_provider,
+            )
+
+        with mock.patch.object(
+            rp,
+            "retrieve_relevant_chunks",
+            return_value=[(CHUNK, 0.9)],
+        ), mock.patch.object(
+            rp,
+            "build_context",
+            return_value="ctx",
+        ), mock.patch.object(
+            rp,
+            "generate_text",
+            side_effect=fake_generate,
+        ) as gen:
+            kw = {} if provider is None else {
+                "provider": provider,
+            }
+
+            out = rp.answer_question(
+                Q,
+                [CHUNK],
+                None,
+                **kw,
+            )
+
         return gen, out
 
     def test_gemini_default_and_explicit_openai(self):
@@ -87,17 +137,32 @@ class GenerationTests(unittest.TestCase):
             self.assertIsNone(cm.exception.__cause__)
 
     def test_empty_response_unknown_provider_and_rate_limit_hook(self):
-        with mock.patch.object(rp, "_generate_gemini", return_value="  "):
+        with mock.patch.object(
+            rp,
+            "_generate_gemini",
+            return_value=generation_result(
+                text="  ",
+                provider="gemini",
+            ),
+        ):
             with self.assertRaises(rp.GenerationUnavailable):
                 rp.generate_text("gemini", MSGS)
+
         with self.assertRaises(ValueError):
             rp.generate_text("nope", MSGS)
-        with mock.patch.object(rp, "check_rate_limit", side_effect=rp.GenerationUnavailable("x")), \
-             mock.patch.object(rp, "_generate_gemini") as g:
+
+        with mock.patch.object(
+            rp,
+            "check_rate_limit",
+            side_effect=rp.GenerationUnavailable("x"),
+        ), mock.patch.object(
+            rp,
+            "_generate_gemini",
+        ) as g:
             with self.assertRaises(rp.GenerationUnavailable):
                 rp.generate_text("gemini", MSGS)
-            g.assert_not_called()
 
+            g.assert_not_called()
 
 class FallbackFlowTests(unittest.TestCase):
     def setup_flow(self, fail=("gemini",)):
